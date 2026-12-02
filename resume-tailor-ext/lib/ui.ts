@@ -89,7 +89,17 @@ export function progressLog(): { root: HTMLElement; add: (message: string) => vo
   };
 }
 
-export function runJob(request: JobRequest, onEvent: (event: JobEvent) => void): Promise<JobEvent> {
+export function runJob(request: JobRequest, onEvent: (event: JobEvent) => void): Promise<JobEvent>;
+export function runJob(
+  request: JobRequest,
+  onEvent: (event: JobEvent) => void,
+  options: { tolerateDisconnect: true },
+): Promise<JobEvent | null>;
+export function runJob(
+  request: JobRequest,
+  onEvent: (event: JobEvent) => void,
+  options: { tolerateDisconnect?: boolean } = {},
+): Promise<JobEvent | null> {
   return new Promise((resolve, reject) => {
     const port = browser.runtime.connect({ name: JOB_PORT });
     let settled = false;
@@ -106,7 +116,9 @@ export function runJob(request: JobRequest, onEvent: (event: JobEvent) => void):
       }
     });
     port.onDisconnect.addListener(() => {
-      if (!settled) reject(new Error('The background worker stopped before finishing.'));
+      if (settled) return;
+      if (options.tolerateDisconnect) resolve(null);
+      else reject(new Error('The background worker stopped before finishing.'));
     });
     port.postMessage(request);
   });

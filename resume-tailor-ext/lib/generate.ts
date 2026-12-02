@@ -43,7 +43,6 @@ export async function startGeneration(
       { role: 'user', content: resumeUser(packet) },
     ],
     turn: 0,
-    resumes: 0,
     startedAt: Date.now(),
   });
 }

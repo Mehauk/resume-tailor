@@ -2,6 +2,7 @@ import type { JobPost, Profile, ProgressPhase, TailoredResume } from './types';
 import type { PageMeta } from './skeleton';
 
 export const JOB_PORT = 'job';
+export const WORKER_PORT = 'writer';
 
 export type ContentRequest =
   | { type: 'SKELETON' }
@@ -36,6 +37,7 @@ export type JobRequest =
 
 export type JobEvent =
   | { type: 'PROGRESS'; phase: ProgressPhase; message: string }
+  | { type: 'STARTED' }
   | { type: 'JOB'; job: JobPost }
   | { type: 'RESUME'; historyId: string; resume: TailoredResume }
   | { type: 'MODELS'; models: string[] }

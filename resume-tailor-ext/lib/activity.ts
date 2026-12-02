@@ -1,4 +1,5 @@
 import { browser } from 'wxt/browser';
+import { RUN_TTL_MS } from './generation';
 import type { JobEvent, JobRequest } from './messages';
 
 export interface ActivityLine {
@@ -17,8 +18,10 @@ export interface ActivityState {
 
 const ACTIVITY_KEY = 'activity';
 const MAX_LINES = 30;
-const RUNNING_FRESH_MS = 90000;
+const HEARTBEAT_STALE_MS = 60000;
 const ABANDONED = 'The background worker stopped mid-job. Reload the extension and try again.';
+const INTERRUPTED = 'The background worker stopped mid-job. Retrying on its own.';
+const RESUMABLE_KINDS: JobRequest['type'][] = ['GENERATE'];
 
 const REQUEST_LABELS: Record<JobRequest['type'], string> = {
   EXTRACT_JOB: 'Reading the job page',
@@ -29,52 +32,59 @@ const REQUEST_LABELS: Record<JobRequest['type'], string> = {
   GITHUB_SYNC: 'Indexing GitHub repositories',
 };
 
-let state: ActivityState | null = null;
-
 export async function beginActivity(kind: JobRequest['type'], detail: string): Promise<void> {
-  state = {
+  await write({
     kind,
     status: 'running',
     detail,
     startedAt: Date.now(),
     updatedAt: Date.now(),
     lines: [{ at: Date.now(), message: detail }],
-  };
-  await flush();
+  });
+}
+
+export async function resumeActivity(kind: JobRequest['type'], detail: string): Promise<void> {
+  const stored = await read();
+  if (!stored || stored.kind !== kind || stored.status === 'done') return void (await beginActivity(kind, detail));
+  await write({ ...withLine(stored, detail), status: 'running' });
 }
 
 export async function noteActivity(message: string): Promise<void> {
-  if (!state) return;
-  state = withLine(state, message);
-  await flush();
+  const current = await read();
+  if (!current) return;
+  await write(withLine(current, message));
 }
 
 export async function endActivity(status: 'done' | 'error', message: string): Promise<void> {
-  if (!state) return;
-  state = { ...withLine(state, message), status };
-  await flush();
+  const current = await read();
+  if (!current) return;
+  await write({ ...withLine(current, message), status });
+}
+
+export async function failActivity(kind: JobRequest['type'], message: string): Promise<void> {
+  const stored = await read();
+  if (!stored || stored.kind !== kind || stored.status !== 'running') return;
+  await write({ ...withLine(stored, message), status: 'error' });
 }
 
 export async function heartbeat(): Promise<void> {
-  if (!state || state.status !== 'running') return;
-  state = { ...state, updatedAt: Date.now() };
-  await flush();
+  const current = await read();
+  if (!current || current.status !== 'running') return;
+  await write({ ...current, updatedAt: Date.now() });
 }
 
 export async function loadActivity(): Promise<ActivityState | null> {
-  const stored = await browser.storage.local.get(ACTIVITY_KEY);
-  const value = (stored?.[ACTIVITY_KEY] as ActivityState) ?? null;
-  if (!value || value.status !== 'running' || Date.now() - value.updatedAt < RUNNING_FRESH_MS) {
-    return value;
-  }
-  const abandoned: ActivityState = {
+  const value = await read();
+  if (!value || value.status !== 'running' || !stale(value)) return value;
+  const message = resumable(value) && Date.now() - value.startedAt < RUN_TTL_MS ? INTERRUPTED : ABANDONED;
+  if (value.lines.at(-1)?.message === message) return value;
+  const next: ActivityState = {
     ...value,
-    status: 'error',
-    updatedAt: Date.now(),
-    lines: [...value.lines, { at: Date.now(), message: ABANDONED }].slice(-MAX_LINES),
+    status: message === INTERRUPTED ? 'running' : 'error',
+    lines: [...value.lines, { at: Date.now(), message }].slice(-MAX_LINES),
   };
-  await browser.storage.local.set({ [ACTIVITY_KEY]: abandoned });
-  return abandoned;
+  await write(next);
+  return next;
 }
 
 export function requestLabel(request: JobRequest): string {
@@ -82,7 +92,11 @@ export function requestLabel(request: JobRequest): string {
 }
 
 export function isRunning(activity: ActivityState | null): boolean {
-  return activity?.status === 'running' && Date.now() - activity.updatedAt < RUNNING_FRESH_MS;
+  return activity?.status === 'running';
+}
+
+export function loopAlive(activity: ActivityState | null): boolean {
+  return activity?.status === 'running' && !stale(activity);
 }
 
 export function outcomeOf(event: JobEvent): string | null {
@@ -102,6 +116,14 @@ export function outcomeOf(event: JobEvent): string | null {
   }
 }
 
+function stale(activity: ActivityState): boolean {
+  return Date.now() - activity.updatedAt >= HEARTBEAT_STALE_MS;
+}
+
+function resumable(activity: ActivityState): boolean {
+  return RESUMABLE_KINDS.includes(activity.kind);
+}
+
 function withLine(current: ActivityState, message: string): ActivityState {
   return {
     ...current,
@@ -110,7 +132,11 @@ function withLine(current: ActivityState, message: string): ActivityState {
   };
 }
 
-async function flush(): Promise<void> {
-  if (!state) return;
-  await browser.storage.local.set({ [ACTIVITY_KEY]: state });
+async function read(): Promise<ActivityState | null> {
+  const stored = await browser.storage.local.get(ACTIVITY_KEY);
+  return (stored?.[ACTIVITY_KEY] as ActivityState) ?? null;
+}
+
+async function write(next: ActivityState): Promise<void> {
+  await browser.storage.local.set({ [ACTIVITY_KEY]: next });
 }

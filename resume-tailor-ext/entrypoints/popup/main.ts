@@ -139,14 +139,20 @@ async function generate(): Promise<void> {
         company: companyInput.value.trim(),
       },
       () => undefined,
+      { tolerateDisconnect: true },
     );
+    if (!event) return setStatus('Still running in the background. The preview opens on its own.');
+    if (event.type === 'STARTED') {
+      setStatus('Writing in a background window. The preview opens when it is ready.');
+      return;
+    }
+    setBusy(false);
     if (event.type === 'RESUME') {
       setStatus('Preview opened in a new tab.');
       await renderHistory();
     }
   } catch (error) {
     setStatus(describe(error), true);
-  } finally {
     setBusy(false);
   }
 }
@@ -202,10 +208,11 @@ function applyActivity(activity: ActivityState): void {
   shownLines = activity.lines.length;
 
   const running = isRunning(activity);
+  const last = activity.lines.at(-1)?.message ?? activity.detail;
   setBusy(running);
-  if (running) setStatus(`${activity.detail}… closing this popup will not stop it.`);
-  else if (activity.status === 'error') setStatus(activity.lines.at(-1)?.message ?? 'Failed', true);
-  else setStatus(activity.lines.at(-1)?.message ?? activity.detail);
+  if (activity.status === 'error') setStatus(last, true);
+  else if (running) setStatus(`${last} — closing this popup will not stop it.`);
+  else setStatus(last);
 }
 
 async function refreshFromStore(): Promise<void> {

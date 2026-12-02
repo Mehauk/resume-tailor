@@ -1,9 +1,16 @@
 import { defineBackground } from 'wxt/utils/define-background';
 import { browser, type Browser } from 'wxt/browser';
-import { JOB_PORT, failure, progress, type JobEvent, type JobRequest } from '../lib/messages';
+import { JOB_PORT, WORKER_PORT, failure, progress, type JobEvent, type JobRequest } from '../lib/messages';
 import { extractJobFromTab } from '../lib/domLoop';
-import { extractIdentity, normalizeUploadedResume, startGeneration, advanceGeneration } from '../lib/generate';
-import { clearRun, loadRun, MAX_RESUMES, saveRun } from '../lib/generation';
+import { extractIdentity, normalizeUploadedResume, startGeneration } from '../lib/generate';
+import { clearRun, loadRun } from '../lib/generation';
+import {
+  GENERATION_ALARM,
+  armGenerationWatchdog,
+  clearGenerationWatchdog,
+  emitter,
+  runGenerationLoop,
+} from '../lib/driver';
 import { listServerModels } from '../lib/llm';
 import { indexRepository, listRepositories, mapWithLimit } from '../lib/github';
 import { loadGithubSettings, saveGithubSettings } from '../lib/storage';
@@ -11,12 +18,14 @@ import { newId, putJob, putRepoIndex } from '../lib/db';
 import {
   beginActivity,
   endActivity,
+  failActivity,
   heartbeat,
-  isRunning,
   loadActivity,
+  loopAlive,
   noteActivity,
   outcomeOf,
   requestLabel,
+  resumeActivity,
 } from '../lib/activity';
 import type { JobPost } from '../lib/types';
 
@@ -24,10 +33,8 @@ type ExtensionPort = Browser.runtime.Port;
 
 const OPTIONS_MENU_ID = 'resume-tailor-options';
 const ANONYMOUS_REPO_LIMIT = 12;
-const WORKER_KEEPALIVE_MS = 15000;
+const WORKER_KEEPALIVE_MS = 10000;
 const MAX_FRAMES = 8;
-const GENERATION_ALARM = 'generation-step';
-const GENERATION_ALARM_PERIOD_MINUTES = 0.5;
 
 interface FrameShape {
   frameId: number;
@@ -35,6 +42,9 @@ interface FrameShape {
 }
 
 const framesByTab = new Map<number, Set<number>>();
+
+let writerPort: ExtensionPort | null = null;
+let writerOpening = false;
 
 export default defineBackground(() => {
   const registerMenu = () =>
@@ -69,6 +79,15 @@ export default defineBackground(() => {
   browser.tabs.onRemoved.addListener((tabId) => framesByTab.delete(tabId));
 
   browser.runtime.onConnect.addListener((port) => {
+    if (port.name === WORKER_PORT) {
+      writerPort = port;
+      writerOpening = false;
+      port.onDisconnect.addListener(() => {
+        if (writerPort === port) writerPort = null;
+        void resumeGeneration(true);
+      });
+      return;
+    }
     if (port.name !== JOB_PORT) return;
     port.onMessage.addListener((request: JobRequest) => {
       void execute((event) => post(port, event), request);
@@ -81,6 +100,7 @@ export default defineBackground(() => {
 });
 
 async function execute(send: (event: JobEvent) => void, request: JobRequest): Promise<void> {
+  if (request.type === 'GENERATE') return void (await handoffGeneration(send, request));
   await withActivity(request.type, requestLabel(request), send, (emit) => run(request, emit));
 }
 
@@ -125,23 +145,6 @@ async function run(request: JobRequest, emit: (event: JobEvent) => void): Promis
     return;
   }
 
-  if (request.type === 'GENERATE') {
-    const job: JobPost = {
-      id: newId(),
-      url: request.jobUrl,
-      pageTitle: '',
-      title: request.jobTitle,
-      company: request.company,
-      text: request.jobText,
-      extractedAt: Date.now(),
-      via: 'manual',
-    };
-    await armGenerationWatchdog();
-    await startGeneration(job, emit);
-    await driveGeneration(emit);
-    return;
-  }
-
   if (request.type === 'TEST_CONNECTION') {
     emit(progress('profile', `Contacting ${request.serverUrl}`));
     emit({ type: 'MODELS', models: await listServerModels(request.serverUrl) });
@@ -167,39 +170,69 @@ async function run(request: JobRequest, emit: (event: JobEvent) => void): Promis
   }
 }
 
-async function driveGeneration(emit: (event: JobEvent) => void): Promise<void> {
-  for (;;) {
-    const outcome = await advanceGeneration(emit);
-    if (outcome.kind === 'idle') return void (await clearGenerationWatchdog());
-    if (outcome.kind === 'done') {
-      await clearGenerationWatchdog();
-      emit({ type: 'RESUME', historyId: outcome.entry.id, resume: outcome.entry.resume });
-      await browser.tabs.create({ url: `${browser.runtime.getURL('/preview.html')}?id=${outcome.entry.id}` });
-      return;
-    }
+async function handoffGeneration(send: (event: JobEvent) => void, request: JobRequest): Promise<void> {
+  if (request.type !== 'GENERATE') return;
+  const job: JobPost = {
+    id: newId(),
+    url: request.jobUrl,
+    pageTitle: '',
+    title: request.jobTitle,
+    company: request.company,
+    text: request.jobText,
+    extractedAt: Date.now(),
+    via: 'manual',
+  };
+  await beginActivity('GENERATE', requestLabel(request));
+  try {
+    await armGenerationWatchdog();
+    await startGeneration(job, emitter(send));
+    await openWriterWindow();
+    send({ type: 'STARTED' });
+  } catch (error) {
+    await endActivity('error', failure(error).message);
+    send(failure(error));
   }
 }
 
-async function resumeGeneration(): Promise<void> {
+async function openWriterWindow(): Promise<void> {
+  if ((await writerBusy()) || writerOpening) return;
+  writerOpening = true;
+  await browser.windows.create({
+    url: browser.runtime.getURL('/worker.html'),
+    type: 'popup',
+    state: 'minimized',
+    width: 480,
+    height: 640,
+    focused: false,
+  });
+}
+
+async function writerBusy(): Promise<boolean> {
+  if (writerPort) return true;
+  const url = browser.runtime.getURL('/worker.html');
+  const windows = await browser.windows.getAll({ populate: true }).catch(() => []);
+  return windows.some((win) => (win.tabs ?? []).some((tab) => tab.url?.startsWith(url)));
+}
+
+async function resumeGeneration(force = false): Promise<void> {
   const pending = await loadRun();
-  if (!pending) return void (await clearGenerationWatchdog());
-  if (isRunning(await loadActivity())) return;
-  if (pending.resumes >= MAX_RESUMES) {
+  if (!pending) {
+    await clearGenerationWatchdog();
+    await failActivity('GENERATE', 'Generation stopped before the model returned a resume.');
+    return;
+  }
+  await armGenerationWatchdog();
+  if (await writerBusy()) return void (await heartbeat());
+  writerOpening = false;
+  const activity = await loadActivity();
+  if (activity?.status === 'error') {
     await clearRun();
     await clearGenerationWatchdog();
     return;
   }
-  pending.resumes += 1;
-  await saveRun(pending);
-  await withActivity('GENERATE', 'Resuming the tailored resume', () => undefined, driveGeneration);
-}
-
-function armGenerationWatchdog(): Promise<void> {
-  return browser.alarms.create(GENERATION_ALARM, { periodInMinutes: GENERATION_ALARM_PERIOD_MINUTES });
-}
-
-function clearGenerationWatchdog(): Promise<boolean> {
-  return browser.alarms.clear(GENERATION_ALARM).catch(() => false);
+  if (!force && loopAlive(activity)) return;
+  await resumeActivity('GENERATE', 'Resuming the tailored resume');
+  await runGenerationLoop();
 }
 
 async function syncGithub(
