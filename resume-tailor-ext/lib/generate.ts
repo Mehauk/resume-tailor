@@ -1,5 +1,5 @@
 import { chat, chatJson, parseJsonLoose, type ChatMessage } from './llm';
-import { NORMALIZE_SYSTEM, RESUME_SYSTEM, normalizeUser, resumeUser } from './prompts';
+import { IDENTITY_SYSTEM, NORMALIZE_SYSTEM, RESUME_SYSTEM, identityUser, normalizeUser, resumeUser } from './prompts';
 import { addHistory, getResume, listRepoIndex, listResumes, newId, putResume } from './db';
 import { loadGithubSettings, loadProfile, loadSkills, loadWorkLog } from './storage';
 import { fetchRepositoryFiles } from './github';
@@ -8,6 +8,7 @@ import type {
   HistoryEntry,
   JobPost,
   NormalizedResume,
+  Profile,
   Skills,
   TailoredResume,
   UploadedResume,
@@ -78,6 +79,42 @@ export async function generateResume(options: {
     });
   }
   throw new Error('The model did not return a resume object after several attempts.');
+}
+
+const IDENTITY_KEYS: (keyof Profile)[] = [
+  'fullName',
+  'headline',
+  'email',
+  'phone',
+  'location',
+  'linkedin',
+  'githubUrl',
+  'portfolio',
+];
+
+const EMAIL_PATTERN = /[\w.+-]+@[\w-]+\.[\w-]+(?:\.[\w-]+)+/;
+
+export async function extractIdentity(): Promise<Partial<Profile>> {
+  const [resume] = await listResumes();
+  if (!resume) throw new Error('Upload a resume first — there is nothing to read contact details from.');
+  const found = await chatJson<Record<string, unknown>>({
+    messages: [
+      { role: 'system', content: IDENTITY_SYSTEM },
+      { role: 'user', content: identityUser(clip(resume.rawText, 6000)) },
+    ],
+    temperature: 0,
+  });
+  const identity: Partial<Profile> = {};
+  for (const key of IDENTITY_KEYS) {
+    const value = found?.[key];
+    if (typeof value === 'string' && value.trim()) identity[key] = value.trim().slice(0, 160);
+  }
+  const email = resume.rawText.match(EMAIL_PATTERN)?.[0];
+  if (email) identity.email = email;
+  if (!Object.keys(identity).length) {
+    throw new Error(`No contact details could be read from ${resume.filename}.`);
+  }
+  return identity;
 }
 
 export async function normalizeUploadedResume(resumeId: string): Promise<UploadedResume> {

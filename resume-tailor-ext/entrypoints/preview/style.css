@@ -237,9 +237,19 @@ button:disabled {
     box-shadow: none;
   }
 
-  .rv-entry,
-  .rv-section {
+  .rv-entry {
     break-inside: avoid;
+  }
+
+  .rv-section > h2,
+  .rv-entry-head {
+    break-after: avoid;
+  }
+
+  li,
+  p {
+    orphans: 2;
+    widows: 2;
   }
 
   [contenteditable="true"]:hover,

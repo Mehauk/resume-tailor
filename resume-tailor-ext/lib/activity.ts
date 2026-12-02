@@ -25,6 +25,7 @@ const REQUEST_LABELS: Record<JobRequest['type'], string> = {
   GENERATE: 'Writing the tailored resume',
   TEST_CONNECTION: 'Testing the model server',
   NORMALIZE_RESUME: 'Normalizing an uploaded resume',
+  EXTRACT_IDENTITY: 'Reading contact details from your resume',
   GITHUB_SYNC: 'Indexing GitHub repositories',
 };
 
@@ -92,6 +93,8 @@ export function outcomeOf(event: JobEvent): string | null {
       return 'Resume ready, preview opened';
     case 'MODELS':
       return `Server reachable: ${event.models.join(', ')}`;
+    case 'IDENTITY':
+      return `Read ${Object.keys(event.profile).length} field(s) from your resume`;
     case 'REPO_INDEX':
       return `Indexed ${event.count} repositor${event.count === 1 ? 'y' : 'ies'}`;
     default:

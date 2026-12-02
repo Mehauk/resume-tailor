@@ -84,6 +84,8 @@ let github: GithubSettings = DEFAULT_GITHUB;
 
 const savedHint = make('span', 'muted small', '');
 const connectionLog = progressLog();
+const identityLog = progressLog();
+const identityInputs = new Map<keyof Profile, HTMLInputElement>();
 const resumeLog = progressLog();
 const githubLog = progressLog();
 const identityGrid = make('div', 'grid-two');
@@ -120,7 +122,7 @@ fill(
   root,
   buildMasthead(),
   buildConnectionCard(),
-  card('Identity', identityGrid),
+  buildIdentityCard(),
   card('Skills & technologies', skillsStack),
   buildWorkLogCard(),
   buildResumesCard(),
@@ -152,6 +154,45 @@ function buildConnectionCard(): HTMLElement {
     ),
     connectionLog.root,
   );
+}
+
+function buildIdentityCard(): HTMLElement {
+  return card(
+    'Identity',
+    identityGrid,
+    fill(make('div', 'row'), button('Fill from latest resume', 'primary', () => void fillIdentity())),
+    identityLog.root,
+  );
+}
+
+async function fillIdentity(): Promise<void> {
+  identityLog.add('Reading your most recent resume');
+  try {
+    const event = await runJob({ type: 'EXTRACT_IDENTITY' }, (update) => logProgress(identityLog, update));
+    if (event.type !== 'IDENTITY') return;
+    const next: Profile = { ...profile };
+    const filled: string[] = [];
+    const kept: string[] = [];
+    for (const key of PROFILE_ORDER) {
+      const input = identityInputs.get(key);
+      const value = event.profile[key];
+      if (!input || !value) continue;
+      if (input.value.trim()) {
+        if (input.value.trim() !== value) kept.push(PROFILE_LABELS[key]);
+        continue;
+      }
+      input.value = value;
+      next[key] = value;
+      filled.push(PROFILE_LABELS[key]);
+    }
+    profile = next;
+    await saveProfile(profile);
+    flashSaved();
+    identityLog.add(filled.length ? `Filled ${filled.join(', ')}` : 'Nothing new to fill');
+    if (kept.length) identityLog.add(`Left as you typed it: ${kept.join(', ')}`);
+  } catch (error) {
+    identityLog.add(describe(error));
+  }
 }
 
 function buildWorkLogCard(): HTMLElement {
@@ -224,9 +265,11 @@ async function init(): Promise<void> {
   ]);
   fill(
     identityGrid,
-    ...PROFILE_ORDER.map((key) =>
-      labelled(PROFILE_LABELS[key], textField('profile', key, () => profile[key])),
-    ),
+    ...PROFILE_ORDER.map((key) => {
+      const input = textField('profile', key, () => profile[key]);
+      identityInputs.set(key, input);
+      return labelled(PROFILE_LABELS[key], input);
+    }),
   );
   fill(skillsStack, ...SKILL_CATEGORIES.map((category) => skillField(category)));
   renderWorkLog();

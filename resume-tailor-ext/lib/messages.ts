@@ -1,4 +1,4 @@
-import type { JobPost, ProgressPhase, TailoredResume } from './types';
+import type { JobPost, Profile, ProgressPhase, TailoredResume } from './types';
 import type { PageMeta } from './skeleton';
 
 export const JOB_PORT = 'job';
@@ -31,6 +31,7 @@ export type JobRequest =
     }
   | { type: 'TEST_CONNECTION'; serverUrl: string }
   | { type: 'NORMALIZE_RESUME'; resumeId: string }
+  | { type: 'EXTRACT_IDENTITY' }
   | { type: 'GITHUB_SYNC' };
 
 export type JobEvent =
@@ -38,6 +39,7 @@ export type JobEvent =
   | { type: 'JOB'; job: JobPost }
   | { type: 'RESUME'; historyId: string; resume: TailoredResume }
   | { type: 'MODELS'; models: string[] }
+  | { type: 'IDENTITY'; profile: Partial<Profile> }
   | { type: 'REPO_INDEX'; count: number; failed: string[] }
   | { type: 'ERROR'; message: string };
 

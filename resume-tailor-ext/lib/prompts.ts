@@ -82,3 +82,21 @@ export function normalizeUser(rawText: string): string {
   return `Extracted resume text:
 ${rawText}`;
 }
+
+export const IDENTITY_SYSTEM = `You extract the candidate's own contact details from raw resume text.
+
+Reply with one JSON object and nothing else. Include only fields you actually found:
+{"fullName":"","headline":"","email":"","phone":"","location":"","linkedin":"","githubUrl":"","portfolio":""}
+
+Rules:
+- Copy values exactly as printed, without labels, bullets or separator characters.
+- fullName is the person the resume is about, usually the first non-empty line.
+- headline is the professional title printed near the name, not a section heading like EXPERIENCE.
+- linkedin, githubUrl and portfolio are the printed URLs or profile paths.
+- Never complete, correct or guess an email address or phone number.
+- Omit a field entirely rather than guessing it. PDF text is often column-shuffled, so a value glued to another value is unreliable.`;
+
+export function identityUser(rawText: string): string {
+  return `Extracted resume text:
+${rawText}`;
+}

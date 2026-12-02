@@ -2,7 +2,7 @@ import { defineBackground } from 'wxt/utils/define-background';
 import { browser, type Browser } from 'wxt/browser';
 import { JOB_PORT, failure, progress, type JobEvent, type JobRequest } from '../lib/messages';
 import { extractJobFromTab } from '../lib/domLoop';
-import { generateResume, normalizeUploadedResume } from '../lib/generate';
+import { extractIdentity, generateResume, normalizeUploadedResume } from '../lib/generate';
 import { listServerModels } from '../lib/llm';
 import { indexRepository, listRepositories, mapWithLimit } from '../lib/github';
 import { loadGithubSettings, saveGithubSettings } from '../lib/storage';
@@ -120,6 +120,12 @@ async function run(request: JobRequest, emit: (event: JobEvent) => void): Promis
   if (request.type === 'TEST_CONNECTION') {
     emit(progress('profile', `Contacting ${request.serverUrl}`));
     emit({ type: 'MODELS', models: await listServerModels(request.serverUrl) });
+    return;
+  }
+
+  if (request.type === 'EXTRACT_IDENTITY') {
+    emit(progress('profile', 'Reading the most recent uploaded resume'));
+    emit({ type: 'IDENTITY', profile: await extractIdentity() });
     return;
   }
 
