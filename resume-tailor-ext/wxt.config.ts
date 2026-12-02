@@ -10,6 +10,7 @@ export default defineConfig({
       'Tailors your resume to any job posting using a local halogen-flash-server model. No backend.',
     permissions: [
       'storage',
+      'alarms',
       'tabs',
       'webNavigation',
       'contextMenus',

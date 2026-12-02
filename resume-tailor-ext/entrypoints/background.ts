@@ -2,12 +2,22 @@ import { defineBackground } from 'wxt/utils/define-background';
 import { browser, type Browser } from 'wxt/browser';
 import { JOB_PORT, failure, progress, type JobEvent, type JobRequest } from '../lib/messages';
 import { extractJobFromTab } from '../lib/domLoop';
-import { extractIdentity, generateResume, normalizeUploadedResume } from '../lib/generate';
+import { extractIdentity, normalizeUploadedResume, startGeneration, advanceGeneration } from '../lib/generate';
+import { clearRun, loadRun, MAX_RESUMES, saveRun } from '../lib/generation';
 import { listServerModels } from '../lib/llm';
 import { indexRepository, listRepositories, mapWithLimit } from '../lib/github';
 import { loadGithubSettings, saveGithubSettings } from '../lib/storage';
 import { newId, putJob, putRepoIndex } from '../lib/db';
-import { beginActivity, endActivity, heartbeat, noteActivity, outcomeOf, requestLabel } from '../lib/activity';
+import {
+  beginActivity,
+  endActivity,
+  heartbeat,
+  isRunning,
+  loadActivity,
+  noteActivity,
+  outcomeOf,
+  requestLabel,
+} from '../lib/activity';
 import type { JobPost } from '../lib/types';
 
 type ExtensionPort = Browser.runtime.Port;
@@ -16,6 +26,8 @@ const OPTIONS_MENU_ID = 'resume-tailor-options';
 const ANONYMOUS_REPO_LIMIT = 12;
 const WORKER_KEEPALIVE_MS = 15000;
 const MAX_FRAMES = 8;
+const GENERATION_ALARM = 'generation-step';
+const GENERATION_ALARM_PERIOD_MINUTES = 0.5;
 
 interface FrameShape {
   frameId: number;
@@ -59,17 +71,30 @@ export default defineBackground(() => {
   browser.runtime.onConnect.addListener((port) => {
     if (port.name !== JOB_PORT) return;
     port.onMessage.addListener((request: JobRequest) => {
-      void execute(port, request);
+      void execute((event) => post(port, event), request);
     });
+  });
+
+  browser.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === GENERATION_ALARM) void resumeGeneration();
   });
 });
 
-async function execute(port: ExtensionPort, request: JobRequest): Promise<void> {
-  await beginActivity(request.type, requestLabel(request));
+async function execute(send: (event: JobEvent) => void, request: JobRequest): Promise<void> {
+  await withActivity(request.type, requestLabel(request), send, (emit) => run(request, emit));
+}
+
+async function withActivity(
+  kind: JobRequest['type'],
+  detail: string,
+  send: (event: JobEvent) => void,
+  work: (emit: (event: JobEvent) => void) => Promise<void>,
+): Promise<void> {
+  await beginActivity(kind, detail);
   const keepalive = setInterval(() => void heartbeat(), WORKER_KEEPALIVE_MS);
   let outcome = 'Finished';
   const emit = (event: JobEvent): void => {
-    post(port, event);
+    send(event);
     if (event.type === 'PROGRESS') {
       void noteActivity(event.message);
       outcome = event.message;
@@ -78,11 +103,11 @@ async function execute(port: ExtensionPort, request: JobRequest): Promise<void> 
     outcome = outcomeOf(event) ?? outcome;
   };
   try {
-    await run(request, emit);
+    await work(emit);
     await endActivity('done', outcome);
   } catch (error) {
     await endActivity('error', failure(error).message);
-    post(port, failure(error));
+    send(failure(error));
   } finally {
     clearInterval(keepalive);
   }
@@ -111,9 +136,9 @@ async function run(request: JobRequest, emit: (event: JobEvent) => void): Promis
       extractedAt: Date.now(),
       via: 'manual',
     };
-    const entry = await generateResume({ job, emit });
-    emit({ type: 'RESUME', historyId: entry.id, resume: entry.resume });
-    await browser.tabs.create({ url: `${browser.runtime.getURL('/preview.html')}?id=${entry.id}` });
+    await armGenerationWatchdog();
+    await startGeneration(job, emit);
+    await driveGeneration(emit);
     return;
   }
 
@@ -140,6 +165,41 @@ async function run(request: JobRequest, emit: (event: JobEvent) => void): Promis
     emit({ type: 'REPO_INDEX', ...(await syncGithub(emit)) });
     return;
   }
+}
+
+async function driveGeneration(emit: (event: JobEvent) => void): Promise<void> {
+  for (;;) {
+    const outcome = await advanceGeneration(emit);
+    if (outcome.kind === 'idle') return void (await clearGenerationWatchdog());
+    if (outcome.kind === 'done') {
+      await clearGenerationWatchdog();
+      emit({ type: 'RESUME', historyId: outcome.entry.id, resume: outcome.entry.resume });
+      await browser.tabs.create({ url: `${browser.runtime.getURL('/preview.html')}?id=${outcome.entry.id}` });
+      return;
+    }
+  }
+}
+
+async function resumeGeneration(): Promise<void> {
+  const pending = await loadRun();
+  if (!pending) return void (await clearGenerationWatchdog());
+  if (isRunning(await loadActivity())) return;
+  if (pending.resumes >= MAX_RESUMES) {
+    await clearRun();
+    await clearGenerationWatchdog();
+    return;
+  }
+  pending.resumes += 1;
+  await saveRun(pending);
+  await withActivity('GENERATE', 'Resuming the tailored resume', () => undefined, driveGeneration);
+}
+
+function armGenerationWatchdog(): Promise<void> {
+  return browser.alarms.create(GENERATION_ALARM, { periodInMinutes: GENERATION_ALARM_PERIOD_MINUTES });
+}
+
+function clearGenerationWatchdog(): Promise<boolean> {
+  return browser.alarms.clear(GENERATION_ALARM).catch(() => false);
 }
 
 async function syncGithub(

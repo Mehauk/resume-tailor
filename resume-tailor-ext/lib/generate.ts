@@ -1,4 +1,5 @@
-import { chat, chatJson, parseJsonLoose, type ChatMessage } from './llm';
+import { chat, chatJson, parseJsonLoose } from './llm';
+import { clearRun, loadRun, MAX_TURNS, saveRun, type GenerationOutcome } from './generation';
 import { IDENTITY_SYSTEM, NORMALIZE_SYSTEM, RESUME_SYSTEM, identityUser, normalizeUser, resumeUser } from './prompts';
 import { addHistory, getResume, listRepoIndex, listResumes, newId, putResume } from './db';
 import { loadGithubSettings, loadProfile, loadSkills, loadWorkLog } from './storage';
@@ -28,57 +29,74 @@ interface GithubToolCall {
   repos?: { repo: string; paths?: string[] }[];
 }
 
-export async function generateResume(options: {
-  job: JobPost;
-  emit: (event: JobEvent) => void;
-}): Promise<HistoryEntry> {
-  const { job, emit } = options;
+export async function startGeneration(
+  job: JobPost,
+  emit: (event: JobEvent) => void,
+): Promise<void> {
   emit(progress('profile', 'Assembling your profile packet'));
   const packet = await buildPacket(job, emit);
   emit(progress('profile', `Packet assembled: ${packet.length.toLocaleString()} characters`));
-  const settings = await loadGithubSettings();
-  const messages: ChatMessage[] = [
-    { role: 'system', content: RESUME_SYSTEM },
-    { role: 'user', content: resumeUser(packet) },
-  ];
+  await saveRun({
+    job,
+    messages: [
+      { role: 'system', content: RESUME_SYSTEM },
+      { role: 'user', content: resumeUser(packet) },
+    ],
+    turn: 0,
+    resumes: 0,
+    startedAt: Date.now(),
+  });
+}
 
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    emit(progress('generate', attempt === 0 ? 'Writing the tailored resume' : `Model turn ${attempt + 1}`));
-    const raw = await chat({ messages, temperature: 0.4 });
-    const parsed = tryParseRecord(raw);
-
-    if (parsed?.action === 'fetch_github_details') {
-      const call = parsed as unknown as GithubToolCall;
-      const wanted = (call.repos ?? []).filter((repo) => repo?.repo);
-      emit(progress('github', `Reading files from ${wanted.map((repo) => repo.repo).join(', ') || 'no repos'}`));
-      const detail = await collectRepoDetails(wanted, settings.pat);
-      messages.push({ role: 'assistant', content: raw });
-      messages.push({ role: 'user', content: detail || 'Those files could not be read. Write the resume from the packet.' });
-      continue;
-    }
-
-    if (parsed && (Array.isArray(parsed.experience) || typeof parsed.summary === 'string')) {
-      const resume = sanitizeResume(parsed);
-      const entry: HistoryEntry = {
-        id: newId(),
-        createdAt: Date.now(),
-        jobUrl: job.url,
-        jobTitle: job.title,
-        company: job.company,
-        resume,
-      };
-      await addHistory(entry);
-      emit(progress('done', 'Resume ready'));
-      return entry;
-    }
-
-    messages.push({ role: 'assistant', content: raw });
-    messages.push({
-      role: 'user',
-      content: 'That reply was not the resume JSON object. Reply with the resume JSON only, no prose.',
-    });
+export async function advanceGeneration(emit: (event: JobEvent) => void): Promise<GenerationOutcome> {
+  const run = await loadRun();
+  if (!run) return { kind: 'idle' };
+  if (run.turn >= MAX_TURNS) {
+    await clearRun();
+    throw new Error('The model did not return a resume object after several attempts.');
   }
-  throw new Error('The model did not return a resume object after several attempts.');
+  emit(progress('generate', run.turn === 0 ? 'Writing the tailored resume' : `Model turn ${run.turn + 1}`));
+  const raw = await chat({ messages: run.messages, temperature: 0.4 });
+  const parsed = tryParseRecord(raw);
+
+  if (parsed?.action === 'fetch_github_details') {
+    const call = parsed as unknown as GithubToolCall;
+    const wanted = (call.repos ?? []).filter((repo) => repo?.repo);
+    emit(progress('github', `Reading files from ${wanted.map((repo) => repo.repo).join(', ') || 'no repos'}`));
+    const detail = await collectRepoDetails(wanted, (await loadGithubSettings()).pat);
+    run.messages.push({ role: 'assistant', content: raw });
+    run.messages.push({
+      role: 'user',
+      content: detail || 'Those files could not be read. Write the resume from the packet.',
+    });
+    run.turn += 1;
+    await saveRun(run);
+    return { kind: 'again' };
+  }
+
+  if (parsed && (Array.isArray(parsed.experience) || typeof parsed.summary === 'string')) {
+    const entry: HistoryEntry = {
+      id: newId(),
+      createdAt: Date.now(),
+      jobUrl: run.job.url,
+      jobTitle: run.job.title,
+      company: run.job.company,
+      resume: sanitizeResume(parsed),
+    };
+    await addHistory(entry);
+    await clearRun();
+    emit(progress('done', 'Resume ready'));
+    return { kind: 'done', entry };
+  }
+
+  run.messages.push({ role: 'assistant', content: raw });
+  run.messages.push({
+    role: 'user',
+    content: 'That reply was not the resume JSON object. Reply with the resume JSON only, no prose.',
+  });
+  run.turn += 1;
+  await saveRun(run);
+  return { kind: 'again' };
 }
 
 const IDENTITY_KEYS: (keyof Profile)[] = [
