@@ -1,0 +1,41 @@
+body {
+  width: 400px;
+  min-height: 480px;
+  padding: 12px;
+}
+
+#app {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.masthead {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.masthead h1 {
+  font-size: 17px;
+}
+
+.status {
+  font-size: 12.5px;
+  min-height: 17px;
+}
+
+textarea.job-text {
+  min-height: 150px;
+  font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.history-item {
+  cursor: pointer;
+}
+
+.history-item:hover {
+  border-color: var(--accent);
+}

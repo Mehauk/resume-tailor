@@ -1,0 +1,282 @@
+import { chat, chatJson, parseJsonLoose, type ChatMessage } from './llm';
+import { NORMALIZE_SYSTEM, RESUME_SYSTEM, normalizeUser, resumeUser } from './prompts';
+import { addHistory, getResume, listRepoIndex, listResumes, newId, putResume } from './db';
+import { loadGithubSettings, loadProfile, loadSkills, loadWorkLog } from './storage';
+import { fetchRepositoryFiles } from './github';
+import { progress, type JobEvent } from './messages';
+import type {
+  HistoryEntry,
+  JobPost,
+  NormalizedResume,
+  Skills,
+  TailoredResume,
+  UploadedResume,
+  WorkLogEntry,
+} from './types';
+
+const BUDGET = {
+  job: 14000,
+  workLog: 12000,
+  resumes: 40000,
+  github: 22000,
+  repoFiles: 40000,
+};
+
+interface GithubToolCall {
+  action: string;
+  repos?: { repo: string; paths?: string[] }[];
+}
+
+export async function generateResume(options: {
+  job: JobPost;
+  emit: (event: JobEvent) => void;
+}): Promise<HistoryEntry> {
+  const { job, emit } = options;
+  emit(progress('profile', 'Assembling your profile packet'));
+  const packet = await buildPacket(job, emit);
+  emit(progress('profile', `Packet assembled: ${packet.length.toLocaleString()} characters`));
+  const settings = await loadGithubSettings();
+  const messages: ChatMessage[] = [
+    { role: 'system', content: RESUME_SYSTEM },
+    { role: 'user', content: resumeUser(packet) },
+  ];
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    emit(progress('generate', attempt === 0 ? 'Writing the tailored resume' : `Model turn ${attempt + 1}`));
+    const raw = await chat({ messages, temperature: 0.4 });
+    const parsed = tryParseRecord(raw);
+
+    if (parsed?.action === 'fetch_github_details') {
+      const call = parsed as unknown as GithubToolCall;
+      const wanted = (call.repos ?? []).filter((repo) => repo?.repo);
+      emit(progress('github', `Reading files from ${wanted.map((repo) => repo.repo).join(', ') || 'no repos'}`));
+      const detail = await collectRepoDetails(wanted, settings.pat);
+      messages.push({ role: 'assistant', content: raw });
+      messages.push({ role: 'user', content: detail || 'Those files could not be read. Write the resume from the packet.' });
+      continue;
+    }
+
+    if (parsed && (Array.isArray(parsed.experience) || typeof parsed.summary === 'string')) {
+      const resume = sanitizeResume(parsed);
+      const entry: HistoryEntry = {
+        id: newId(),
+        createdAt: Date.now(),
+        jobUrl: job.url,
+        jobTitle: job.title,
+        company: job.company,
+        resume,
+      };
+      await addHistory(entry);
+      emit(progress('done', 'Resume ready'));
+      return entry;
+    }
+
+    messages.push({ role: 'assistant', content: raw });
+    messages.push({
+      role: 'user',
+      content: 'That reply was not the resume JSON object. Reply with the resume JSON only, no prose.',
+    });
+  }
+  throw new Error('The model did not return a resume object after several attempts.');
+}
+
+export async function normalizeUploadedResume(resumeId: string): Promise<UploadedResume> {
+  const resume = await getResume(resumeId);
+  if (!resume) throw new Error('That uploaded resume no longer exists.');
+  const normalized = await chatJson<NormalizedResume>({
+    messages: [
+      { role: 'system', content: NORMALIZE_SYSTEM },
+      { role: 'user', content: normalizeUser(clip(resume.rawText, 30000)) },
+    ],
+    temperature: 0.1,
+  });
+  const merged: UploadedResume = { ...resume, normalized: sanitizeNormalized(normalized) };
+  await putResume(merged);
+  return merged;
+}
+
+async function buildPacket(job: JobPost, emit: (event: JobEvent) => void): Promise<string> {
+  const [profile, skills, workLog, resumes, repos, settings] = await Promise.all([
+    loadProfile(),
+    loadSkills(),
+    loadWorkLog(),
+    listResumes(),
+    listRepoIndex(),
+    loadGithubSettings(),
+  ]);
+  const active = resumes.filter((resume) => resume.active);
+  const indexed = repos.filter((repo) => !settings.excluded.includes(repo.fullName));
+  emit(progress('profile', `${active.length} uploaded resume(s), ${indexed.length} indexed repo(s)`));
+
+  return [
+    section('CANDIDATE', contactLines(profile)),
+    section('SKILLS', skillLines(skills)),
+    section('WORK LOG, NEWEST FIRST', clip(workLogLines(workLog), BUDGET.workLog)),
+    section('UPLOADED RESUMES', clip(resumeLines(active), BUDGET.resumes)),
+    section('GITHUB REPOSITORY INDEX', clip(repoLines(indexed), BUDGET.github)),
+    section(
+      'TARGET JOB',
+      `Title: ${job.title || 'unknown'}\nCompany: ${job.company || 'unknown'}\nURL: ${job.url}\n\n${clip(job.text, BUDGET.job)}`,
+    ),
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function section(title: string, body: string): string {
+  return body.trim() ? `=== ${title} ===\n${body.trim()}` : '';
+}
+
+function contactLines(profile: Awaited<ReturnType<typeof loadProfile>>): string {
+  return [
+    profile.fullName,
+    profile.headline,
+    profile.email,
+    profile.phone,
+    profile.location,
+    profile.linkedin && `LinkedIn: ${profile.linkedin}`,
+    profile.githubUrl && `GitHub: ${profile.githubUrl}`,
+    profile.portfolio && `Portfolio: ${profile.portfolio}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function skillLines(skills: Skills): string {
+  return Object.entries(skills)
+    .filter(([, items]) => items.length)
+    .map(([category, items]) => `${category}: ${items.join(', ')}`)
+    .join('\n');
+}
+
+function workLogLines(entries: WorkLogEntry[]): string {
+  return entries
+    .map((entry) => `- ${entry.text}${entry.tags.length ? ` [${entry.tags.join(', ')}]` : ''}`)
+    .join('\n');
+}
+
+function resumeLines(resumes: UploadedResume[]): string {
+  return resumes
+    .map((resume) => {
+      const body = resume.normalized
+        ? JSON.stringify(resume.normalized)
+        : resume.rawText;
+      return `--- ${resume.filename} (${resume.kind}) ---\n${body}`;
+    })
+    .join('\n\n');
+}
+
+function repoLines(repos: Awaited<ReturnType<typeof listRepoIndex>>): string {
+  return repos
+    .map((repo) => {
+      const lines = [
+        `${repo.fullName} | ${repo.language || 'unknown'} | pushed ${repo.pushedAt.slice(0, 10)}`,
+        repo.description && `about: ${repo.description}`,
+        repo.topics.length && `topics: ${repo.topics.join(', ')}`,
+        repo.readme && `readme: ${oneLine(repo.readme).slice(0, 700)}`,
+        repo.manifests.length &&
+          `manifests: ${repo.manifests.map((manifest) => manifest.path).join(', ')}`,
+        repo.tree.length && `files: ${repo.tree.slice(0, 25).join(', ')}`,
+      ].filter(Boolean);
+      return lines.join('\n');
+    })
+    .join('\n\n');
+}
+
+async function collectRepoDetails(
+  requested: { repo: string; paths?: string[] }[],
+  pat: string,
+): Promise<string> {
+  const chunks: string[] = [];
+  for (const item of requested.slice(0, 4)) {
+    const files = await fetchRepositoryFiles(item.repo, item.paths ?? [], pat).catch(() => []);
+    for (const file of files) chunks.push(`--- ${item.repo}:${file.path} ---\n${file.content}`);
+  }
+  return chunks.join('\n\n').slice(0, BUDGET.repoFiles);
+}
+
+function tryParseRecord(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed = parseJsonLoose<unknown>(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeResume(value: Record<string, unknown>): TailoredResume {
+  return {
+    headline: text(value.headline),
+    summary: text(value.summary),
+    skillGroups: objects(value.skillGroups)
+      .slice(0, 5)
+      .map((group) => ({ category: text(group.category), items: strings(group.items) }))
+      .filter((group) => group.category || group.items.length),
+    experience: objects(value.experience)
+      .slice(0, 8)
+      .map((role) => ({
+        company: text(role.company),
+        role: text(role.role),
+        location: text(role.location),
+        dates: text(role.dates),
+        bullets: strings(role.bullets).slice(0, 5),
+      })),
+    projects: objects(value.projects)
+      .slice(0, 4)
+      .map((project) => ({
+        name: text(project.name),
+        url: text(project.url) || undefined,
+        techStack: strings(project.techStack).slice(0, 8),
+        bullets: strings(project.bullets).slice(0, 4),
+      }))
+      .filter((project) => project.name),
+    education: objects(value.education)
+      .slice(0, 4)
+      .map((entry) => ({ school: text(entry.school), degree: text(entry.degree), dates: text(entry.dates) })),
+  };
+}
+
+function sanitizeNormalized(value: NormalizedResume): NormalizedResume {
+  return {
+    roles: objects(value?.roles).map((role) => ({
+      company: text(role.company),
+      role: text(role.role),
+      location: text(role.location),
+      dates: text(role.dates),
+      bullets: strings(role.bullets),
+    })),
+    education: objects(value?.education).map((entry) => ({
+      school: text(entry.school),
+      degree: text(entry.degree),
+      dates: text(entry.dates),
+    })),
+    certifications: strings(value?.certifications),
+    skills: strings(value?.skills),
+  };
+}
+
+function objects(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is Record<string, unknown> => !!item && typeof item === 'object')
+    : [];
+}
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.map((item) => text(item)).filter(Boolean)
+    : [];
+}
+
+function text(value: unknown): string {
+  return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+}
+
+function oneLine(value: string): string {
+  return value.replace(/[#*`>|-]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function clip(value: string, max: number): string {
+  return value.length > max ? `${value.slice(0, max)}\n[truncated]` : value;
+}
