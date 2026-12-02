@@ -1,9 +1,10 @@
 import { browser } from 'wxt/browser';
+import { DEFAULT_GITHUB_USERNAME, DEFAULT_MODEL, DEFAULT_PAT, DEFAULT_SERVER_URL } from './env';
 import type { GithubSettings, Profile, ServerConfig, Skills, WorkLogEntry } from './types';
 
 export const DEFAULT_CONFIG: ServerConfig = {
-  serverUrl: 'http://10.0.0.68:8080',
-  model: 'halogen-qwen3.8-flash-next',
+  serverUrl: DEFAULT_SERVER_URL,
+  model: DEFAULT_MODEL,
   maxTokens: 8192,
   timeoutMs: 180000,
 };
@@ -36,8 +37,8 @@ export const DEFAULT_SKILLS: Skills = {
 };
 
 export const DEFAULT_GITHUB: GithubSettings = {
-  pat: '',
-  username: '',
+  pat: DEFAULT_PAT,
+  username: DEFAULT_GITHUB_USERNAME,
   excluded: [],
   lastSyncAt: null,
 };

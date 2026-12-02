@@ -1,4 +1,10 @@
 import { defineConfig } from 'wxt';
+import { loadEnv } from 'vite';
+
+const ENV_PREFIXES = ['VITE_', 'WXT_', 'DEFAULT_'];
+
+const env = loadEnv('production', '.', ENV_PREFIXES);
+const serverUrl = (env.DEFAULT_SERVER_URL ?? 'http://10.0.0.68:8080').replace(/\/+$/, '');
 
 export default defineConfig({
   srcDir: '.',
@@ -18,7 +24,7 @@ export default defineConfig({
     ],
     optional_host_permissions: ['http://*/*', 'https://*/*'],
     host_permissions: [
-      'http://10.0.0.68:8080/*',
+      `${serverUrl}/*`,
       'https://api.github.com/*',
       'https://raw.githubusercontent.com/*',
     ],
@@ -36,5 +42,6 @@ export default defineConfig({
   },
   vite: () => ({
     define: { global: 'globalThis' },
+    envPrefix: ENV_PREFIXES,
   }),
 });
