@@ -24,6 +24,8 @@ const BUDGET = {
   repoFiles: 40000,
 };
 
+const PROGRESS_EVERY_MS = 20000;
+
 interface GithubToolCall {
   action: string;
   repos?: { repo: string; paths?: string[] }[];
@@ -63,7 +65,7 @@ export async function advanceGeneration(emit: (event: JobEvent) => void): Promis
     throw new Error(`The model kept asking for repository files for ${MAX_FETCH_TURNS} turns without writing the resume.`);
   }
   emit(progress('generate', run.turn === 0 ? 'Writing the tailored resume' : `Model turn ${run.turn + 1}`));
-  const raw = await chat({ messages: run.messages, temperature: 0.4 });
+  const raw = await chat({ messages: run.messages, temperature: 0.4, onDelta: writing(emit) });
   const parsed = tryParseRecord(raw);
 
   if (parsed?.action === 'fetch_github_details') {
@@ -349,4 +351,13 @@ function snippet(value: string): string {
   const flat = value.replace(/\s+/g, ' ').trim();
   if (!flat) return 'empty reply';
   return flat.length > 220 ? `${flat.slice(0, 220)}…` : flat;
+}
+
+function writing(emit: (event: JobEvent) => void): (chars: number) => void {
+  let lastAt = Date.now();
+  return (chars) => {
+    if (Date.now() - lastAt < PROGRESS_EVERY_MS) return;
+    lastAt = Date.now();
+    emit(progress('generate', `Model is writing — ${chars.toLocaleString()} characters so far`));
+  };
 }

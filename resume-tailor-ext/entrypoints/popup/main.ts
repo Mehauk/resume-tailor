@@ -210,9 +210,9 @@ function applyActivity(activity: ActivityState): void {
   const running = isRunning(activity);
   const last = activity.lines.at(-1)?.message ?? activity.detail;
   setBusy(running);
-  if (activity.status === 'error') setStatus(last, true);
+  if (activity.status === 'error') setStatus('', true);
   else if (running) setStatus(`${last} — closing this popup will not stop it.`);
-  else setStatus(last);
+  else setStatus('');
 }
 
 async function refreshFromStore(): Promise<void> {

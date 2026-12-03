@@ -189,6 +189,8 @@ async function handoffGeneration(send: (event: JobEvent) => void, request: JobRe
     await openWriterWindow();
     send({ type: 'STARTED' });
   } catch (error) {
+    await clearRun();
+    await clearGenerationWatchdog();
     await endActivity('error', failure(error).message);
     send(failure(error));
   }
@@ -197,21 +199,24 @@ async function handoffGeneration(send: (event: JobEvent) => void, request: JobRe
 async function openWriterWindow(): Promise<void> {
   if ((await writerBusy()) || writerOpening) return;
   writerOpening = true;
-  await browser.windows.create({
-    url: browser.runtime.getURL('/worker.html'),
-    type: 'popup',
-    state: 'minimized',
-    width: 480,
-    height: 640,
-    focused: false,
-  });
+  const url = browser.runtime.getURL('/worker.html');
+  try {
+    await browser.windows.create({ url, type: 'popup', state: 'minimized' });
+  } catch {
+    try {
+      await browser.tabs.create({ url, active: false });
+    } catch (error) {
+      writerOpening = false;
+      throw error;
+    }
+  }
 }
 
 async function writerBusy(): Promise<boolean> {
   if (writerPort) return true;
   const url = browser.runtime.getURL('/worker.html');
-  const windows = await browser.windows.getAll({ populate: true }).catch(() => []);
-  return windows.some((win) => (win.tabs ?? []).some((tab) => tab.url?.startsWith(url)));
+  const tabs = await browser.tabs.query({}).catch(() => []);
+  return tabs.some((tab) => tab.url?.startsWith(url));
 }
 
 async function resumeGeneration(force = false): Promise<void> {
@@ -222,8 +227,6 @@ async function resumeGeneration(force = false): Promise<void> {
     return;
   }
   await armGenerationWatchdog();
-  if (await writerBusy()) return void (await heartbeat());
-  writerOpening = false;
   const activity = await loadActivity();
   if (activity?.status === 'error') {
     await clearRun();
@@ -231,6 +234,7 @@ async function resumeGeneration(force = false): Promise<void> {
     return;
   }
   if (!force && loopAlive(activity)) return;
+  writerOpening = false;
   await resumeActivity('GENERATE', 'Resuming the tailored resume');
   await runGenerationLoop();
 }

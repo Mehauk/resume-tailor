@@ -1,6 +1,6 @@
 import '../../styles/ui.css';
 import './style.css';
-import { browser } from 'wxt/browser';
+import { browser, type Browser } from 'wxt/browser';
 import { endActivity, resumeActivity } from '../../lib/activity';
 import { clearGenerationWatchdog, runGenerationLoop } from '../../lib/driver';
 import { clearRun, loadRun } from '../../lib/generation';
@@ -16,7 +16,7 @@ const stopButton = button('Stop and close', 'ghost', () => void stop());
 
 fill(root, make('h1', '', 'Writing your tailored resume'), log.root, statusLine, stopButton);
 
-browser.runtime.connect({ name: WORKER_PORT });
+const workerPort: Browser.runtime.Port = browser.runtime.connect({ name: WORKER_PORT });
 
 void run();
 
@@ -36,6 +36,7 @@ async function stop(): Promise<void> {
   await clearRun();
   await clearGenerationWatchdog();
   await endActivity('error', 'Generation stopped.');
+  workerPort.disconnect();
   window.close();
 }
 

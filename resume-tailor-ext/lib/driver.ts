@@ -1,5 +1,6 @@
 import { browser } from 'wxt/browser';
 import { endActivity, failActivity, heartbeat, noteActivity } from './activity';
+import { clearRun } from './generation';
 import { advanceGeneration } from './generate';
 import type { JobEvent } from './messages';
 
@@ -46,6 +47,8 @@ export async function runGenerationLoop(onEvent?: (event: JobEvent) => void): Pr
   try {
     await driveGeneration(emitter(onEvent));
   } catch (error) {
+    await clearRun();
+    await clearGenerationWatchdog();
     await endActivity('error', error instanceof Error ? error.message : String(error));
   } finally {
     clearInterval(keepalive);

@@ -10,7 +10,10 @@ export interface ChatRequest {
   temperature?: number;
   maxTokens?: number;
   signal?: AbortSignal;
+  onDelta?: (chars: number) => void;
 }
+
+const MAX_TURN_MS = 20 * 60 * 1000;
 
 export function endpointUrl(serverUrl: string, path: string): string {
   return `${serverUrl.replace(/\/+$/, '')}${path}`;
@@ -19,8 +22,21 @@ export function endpointUrl(serverUrl: string, path: string): string {
 export async function chat(request: ChatRequest): Promise<string> {
   const config = await loadConfig();
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), config.timeoutMs);
-  request.signal?.addEventListener('abort', () => controller.abort(), { once: true });
+  let expired = 'silence' as 'silence' | 'turn';
+  let silence: ReturnType<typeof setTimeout> | undefined;
+  const armSilence = (): void => {
+    clearTimeout(silence);
+    expired = 'silence';
+    silence = setTimeout(() => controller.abort(), config.timeoutMs);
+  };
+  const turn = setTimeout(() => {
+    expired = 'turn';
+    controller.abort();
+  }, MAX_TURN_MS);
+  const abort = () => controller.abort();
+  request.signal?.addEventListener('abort', abort, { once: true });
+  armSilence();
+  let content = '';
   try {
     const response = await fetch(endpointUrl(config.serverUrl, '/v1/chat/completions'), {
       method: 'POST',
@@ -30,26 +46,59 @@ export async function chat(request: ChatRequest): Promise<string> {
         messages: request.messages,
         temperature: request.temperature ?? 0.2,
         max_tokens: request.maxTokens ?? config.maxTokens,
-        stream: false,
+        stream: true,
       }),
       signal: controller.signal,
     });
     if (!response.ok) {
       throw new Error(`Model server returned ${response.status}: ${(await response.text()).slice(0, 300)}`);
     }
-    const payload = (await response.json()) as {
-      choices?: { message?: { content?: string } }[];
-    };
-    const content = stripReasoning(payload.choices?.[0]?.message?.content ?? '');
-    if (!content.trim()) throw new Error('Model server returned an empty completion');
-    return content;
+    if (!response.body) throw new Error('Model server returned no response body');
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let held = '';
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      armSilence();
+      held += decoder.decode(next.value, { stream: true });
+      const lines = held.split(/\r?\n/);
+      held = lines.pop() ?? '';
+      for (const line of lines) content += deltaOf(line);
+      request.onDelta?.(content.length);
+    }
+    const answer = stripReasoning(content);
+    if (!answer.trim()) throw new Error('Model server returned an empty completion');
+    return answer;
   } catch (error) {
     if (controller.signal.aborted) {
-      throw new Error(`Model server did not answer within ${config.timeoutMs} ms`);
+      if (expired === 'turn') {
+        throw new Error(`Model server kept answering for ${MAX_TURN_MS / 60000} minutes without finishing`);
+      }
+      throw new Error(
+        content
+          ? `Model server went silent after ${content.length.toLocaleString()} characters of reply`
+          : `Model server did not answer within ${config.timeoutMs.toLocaleString()} ms`,
+      );
     }
     throw unreachable(error, endpointUrl(config.serverUrl, '/v1/chat/completions'));
   } finally {
-    clearTimeout(timer);
+    clearTimeout(silence);
+    clearTimeout(turn);
+    request.signal?.removeEventListener('abort', abort);
+  }
+}
+
+function deltaOf(line: string): string {
+  const text = line.trim();
+  if (!text.startsWith('data:')) return '';
+  const payload = text.slice(5).trim();
+  if (!payload || payload === '[DONE]') return '';
+  try {
+    const chunk = JSON.parse(payload) as { choices?: { delta?: { content?: string } }[] };
+    return chunk.choices?.[0]?.delta?.content ?? '';
+  } catch {
+    return '';
   }
 }
 
