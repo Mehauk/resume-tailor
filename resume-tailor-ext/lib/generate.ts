@@ -1,5 +1,5 @@
 import { chat, chatJson, parseJsonLoose } from './llm';
-import { clearRun, loadRun, MAX_TURNS, saveRun, type GenerationOutcome } from './generation';
+import { clearRun, loadRun, MAX_FETCH_TURNS, MAX_RETRIES, saveRun, type GenerationOutcome } from './generation';
 import { IDENTITY_SYSTEM, NORMALIZE_SYSTEM, RESUME_SYSTEM, identityUser, normalizeUser, resumeUser } from './prompts';
 import { addHistory, getResume, listRepoIndex, listResumes, newId, putResume } from './db';
 import { loadGithubSettings, loadProfile, loadSkills, loadWorkLog } from './storage';
@@ -43,6 +43,7 @@ export async function startGeneration(
       { role: 'user', content: resumeUser(packet) },
     ],
     turn: 0,
+    retries: 0,
     startedAt: Date.now(),
   });
 }
@@ -50,9 +51,16 @@ export async function startGeneration(
 export async function advanceGeneration(emit: (event: JobEvent) => void): Promise<GenerationOutcome> {
   const run = await loadRun();
   if (!run) return { kind: 'idle' };
-  if (run.turn >= MAX_TURNS) {
+  const retries = run.retries ?? 0;
+  if (retries >= MAX_RETRIES) {
     await clearRun();
-    throw new Error('The model did not return a resume object after several attempts.');
+    throw new Error(
+      `The model sent ${retries} replies that were not the resume JSON. The last one is in the log above.`,
+    );
+  }
+  if (run.turn >= MAX_FETCH_TURNS) {
+    await clearRun();
+    throw new Error(`The model kept asking for repository files for ${MAX_FETCH_TURNS} turns without writing the resume.`);
   }
   emit(progress('generate', run.turn === 0 ? 'Writing the tailored resume' : `Model turn ${run.turn + 1}`));
   const raw = await chat({ messages: run.messages, temperature: 0.4 });
@@ -88,12 +96,14 @@ export async function advanceGeneration(emit: (event: JobEvent) => void): Promis
     return { kind: 'done', entry };
   }
 
+  emit(progress('generate', `Rejected reply, ${parsed ? 'wrong shape' : 'no JSON object'}: ${snippet(raw)}`));
   run.messages.push({ role: 'assistant', content: raw });
   run.messages.push({
     role: 'user',
     content: 'That reply was not the resume JSON object. Reply with the resume JSON only, no prose.',
   });
   run.turn += 1;
+  run.retries = retries + 1;
   await saveRun(run);
   return { kind: 'again' };
 }
@@ -333,4 +343,10 @@ function oneLine(value: string): string {
 
 function clip(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, max)}\n[truncated]` : value;
+}
+
+function snippet(value: string): string {
+  const flat = value.replace(/\s+/g, ' ').trim();
+  if (!flat) return 'empty reply';
+  return flat.length > 220 ? `${flat.slice(0, 220)}…` : flat;
 }

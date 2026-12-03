@@ -5,12 +5,14 @@ import type { HistoryEntry, JobPost } from './types';
 const RUN_KEY = 'generation';
 
 export const RUN_TTL_MS = 6 * 60 * 60 * 1000;
-export const MAX_TURNS = 4;
+export const MAX_FETCH_TURNS = 8;
+export const MAX_RETRIES = 3;
 
 export interface GenerationRun {
   job: JobPost;
   messages: ChatMessage[];
   turn: number;
+  retries: number;
   startedAt: number;
 }
 
